@@ -400,7 +400,7 @@ def main():
                 
                 # Dibujar el texto agrandado y en negrita (escala=0.9, grosor=2)
                 cv2.putText(
-                    frame, "BIG BROTHER IS WATCHING YOU",
+                    frame, "POSIBLE USO DE CELULAR",
                     (90, 52), cv2.FONT_HERSHEY_DUPLEX, 0.9,
                     (255, 255, 255), 2, cv2.LINE_AA
                 )
