@@ -1,19 +1,27 @@
 """
-phone_stairs_alert
--------------------
-Detecta si una persona podría estar usando el celular mientras sube o baja
-escaleras, a partir de dos señales de postura obtenidas con la Tasks API de
-MediaPipe (mp.tasks.vision.PoseLandmarker):
+phone_stairs_alert (v2 — detección híbrida pose + objeto)
+-----------------------------------------------------------
+Detecta si una persona está sosteniendo/usando el celular mientras sube o
+baja escaleras, combinando dos modelos de la Tasks API de MediaPipe:
 
-  1. Cabeza agachada (nariz por debajo de la línea de hombros)
-  2. Brazos llevados hacia el pecho (muñecas cerca del torso, entre hombros y caderas)
+  1. ObjectDetector (EfficientDet-Lite0, COCO)  -> localiza el celular en el frame
+  2. PoseLandmarker                              -> localiza las muñecas de la persona
 
-Cuando ambas condiciones se sostienen por varios frames consecutivos,
-se dispara una alerta sonora + un aviso visual en pantalla.
+La señal de alerta es: "hay un celular detectado y su posición está cerca
+de una muñeca de la persona" (es decir, lo está sosteniendo), sostenido
+durante varios frames consecutivos.
 
-Requiere el archivo de modelo 'pose_landmarker_lite.task' en la misma carpeta.
-Descárgalo con:
+Este enfoque reemplaza la versión anterior basada solo en heurísticas de
+postura (cabeza agachada + brazos al pecho), que resultó poco confiable,
+especialmente con cámaras en ángulo elevado.
+
+Requiere DOS archivos de modelo en la misma carpeta:
+
+  pose_landmarker_lite.task
     curl -o pose_landmarker_lite.task -L https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task
+
+  efficientdet_lite0.tflite
+    curl -o efficientdet_lite0.tflite -L https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite
 
 Uso:
     python main.py
@@ -25,7 +33,6 @@ import time
 import math
 import csv
 from datetime import datetime
-import numpy as np
 import cv2
 import mediapipe as mp
 from mediapipe.tasks import python as mp_tasks_python
@@ -37,217 +44,157 @@ import subprocess
 # --------------------------------------------------------------------------
 
 CAM_INDEX = 0
-MODEL_PATH = "pose_landmarker_lite.task"
+POSE_MODEL_PATH = "pose_landmarker_lite.task"
+OBJ_MODEL_PATH = "efficientdet_lite2.tflite"   # más preciso que lite0, ver README para lite0 vs lite2
 
-FRAMES_TO_CONFIRM = 12
 ALERT_COOLDOWN_SEC = 4.0
 
-MIRADA_ABAJO_OFFSET = 0.07  # Desviación respecto a la postura normal para activar alerta
-WRIST_TO_CHEST_RATIO_THRESHOLD = 0.55
+PHONE_SCORE_MIN = 0.30         # confianza mínima del detector de objetos para aceptar "cell phone"
+                                # (bajado de 0.35: con la ventana temporal tolerante, un umbral algo
+                                # más laxo captura más detecciones débiles sin disparar solo)
+PHONE_WRIST_DIST_FACTOR = 1.3  # qué tan cerca debe estar el centro del celular de una muñeca,
+                                # como múltiplo del tamaño (ancho/alto) de la caja del celular
+PHONE_MIN_AREA_RATIO = 0.004   # Tier B (sin muñeca visible): área mínima del celular relativa
+                                # al frame para considerarlo "en primer plano" (no en el fondo)
 
-# Configuración de sonido
-# Puedes usar cualquier sonido de macOS (ej: "/System/Library/Sounds/Glass.aiff", "Sosumi.aiff", etc.)
-# o escribir "say" para activar la síntesis de voz ("Big Brother is watching you")
-ALERT_SOUND_PATH = "/System/Library/Sounds/Glass.aiff"
-
-# Usar SOLO la métrica nariz-hombros (estable, ya calibrada). La métrica ojos-orejas
-# se desactiva porque tiene una escala mucho más ruidosa e inconsistente cuando el
-# brazo/celular tapa parcialmente la cara, lo que invalidaba la calibración dinámica.
-USE_EYES_EARS_METRIC = False
+# Ventana de tiempo real (no de conteo de frames) tolerante a detecciones perdidas.
+# Usar segundos en vez de frames evita que el comportamiento cambie si el FPS baja
+# (por ejemplo al usar un modelo más pesado como efficientdet_lite2).
+VENTANA_SEGUNDOS = 1.0      # cuánto tiempo hacia atrás se evalúa
+MIN_RATIO_VENTANA = 0.40   # fracción de muestras en la ventana que deben ser True
 
 VISIBILITY_MIN = 0.4
 
-# Índices de landmarks (33 puntos, mismo esquema que la API vieja)
-NOSE = 0
-LEFT_SHOULDER, RIGHT_SHOULDER = 11, 12
-LEFT_ELBOW, RIGHT_ELBOW = 13, 14
 LEFT_WRIST, RIGHT_WRIST = 15, 16
-LEFT_HIP, RIGHT_HIP = 23, 24
 
-# Conexiones mínimas para dibujar un esqueleto simple (ya no viene mp.solutions.drawing_utils)
-CONNECTIONS = [
-    (LEFT_SHOULDER, RIGHT_SHOULDER),
-    (LEFT_SHOULDER, LEFT_ELBOW), (LEFT_ELBOW, LEFT_WRIST),
-    (RIGHT_SHOULDER, RIGHT_ELBOW), (RIGHT_ELBOW, RIGHT_WRIST),
-    (LEFT_SHOULDER, LEFT_HIP), (RIGHT_SHOULDER, RIGHT_HIP),
-    (LEFT_HIP, RIGHT_HIP),
-    (NOSE, LEFT_SHOULDER), (NOSE, RIGHT_SHOULDER),
-]
+ALERT_SOUND_PATH = "/System/Library/Sounds/Glass.aiff"
 
 
 # --------------------------------------------------------------------------
-# Sonido de alerta (usando afplay o síntesis de voz en macOS)
+# Sonido de alerta
 # --------------------------------------------------------------------------
 
 def reproducir_alerta():
     try:
-        if ALERT_SOUND_PATH.lower() == "say":
-            # Monica (voz femenina en español) o cualquier voz del sistema
-            subprocess.Popen(["say", "-v", "Monica", "Big Brother is watching you"])
-        else:
-            subprocess.Popen(["afplay", ALERT_SOUND_PATH])
+        subprocess.Popen(["afplay", ALERT_SOUND_PATH])
     except Exception as e:
         print(f"[WARN] No se pudo reproducir el sonido: {e}")
 
 
 # --------------------------------------------------------------------------
-# Utilidades geométricas
+# Utilidades
 # --------------------------------------------------------------------------
 
 def distancia(a, b):
     return math.hypot(a[0] - b[0], a[1] - b[1])
 
 
-def dist_punto_segmento(p, a, b):
-    # Vector del segmento AB
-    ab = (b[0] - a[0], b[1] - a[1])
-    # Vector AP
-    ap = (p[0] - a[0], p[1] - a[1])
-    # Longitud al cuadrado de AB
-    ab_len2 = ab[0]**2 + ab[1]**2
-    if ab_len2 < 1e-6:
-        return distancia(p, a)
-    # Proyección t sobre la recta infinita (limitada al segmento [0, 1])
-    t = (ap[0] * ab[0] + ap[1] * ab[1]) / ab_len2
-    t = max(0.0, min(1.0, t))
-    # Punto proyectado más cercano
-    mas_cercano = (a[0] + t * ab[0], a[1] + t * ab[1])
-    return distancia(p, mas_cercano)
-
-
-def dibujar_ojo(frame, x, y, size=15):
-    # Dibuja la esclerótica (blanco del ojo) con contorno suave
-    pts = np.array([
-        [x - size, y], 
-        [x - size//2, y - size//3], 
-        [x + size//2, y - size//3], 
-        [x + size, y],
-        [x + size//2, y + size//3], 
-        [x - size//2, y + size//3]
-    ], np.int32)
-    cv2.fillPoly(frame, [pts], (255, 255, 255))
-    # Contorno negro del ojo
-    cv2.polylines(frame, [pts], True, (0, 0, 0), 1, cv2.LINE_AA)
-    # Dibuja el iris (azul de seguridad de Big Brother)
-    cv2.circle(frame, (x, y), size//2, (180, 80, 0), -1, cv2.LINE_AA)
-    # Dibuja la pupila (negro)
-    cv2.circle(frame, (x, y), size//4, (0, 0, 0), -1, cv2.LINE_AA)
-    # Reflejo de luz (blanco)
-    cv2.circle(frame, (x - size//6, y - size//6), size//10 + 1, (255, 255, 255), -1, cv2.LINE_AA)
-
-
 def landmark_visible(lm):
-    # visibility puede no venir presente según el modelo; si no está, se asume visible
     v = getattr(lm, "visibility", 1.0)
     return v is None or v >= VISIBILITY_MIN
 
 
-def evaluar_postura(landmarks, w, h, head_threshold=0.10, wrist_threshold=WRIST_TO_CHEST_RATIO_THRESHOLD):
+def extraer_munecas(pose_landmarks, w, h):
+    """Devuelve dict con las muñecas visibles en píxeles, ej: {'izq': (x,y), 'der': (x,y)}"""
+    munecas = {}
+    if not pose_landmarks:
+        return munecas
+    landmarks = pose_landmarks[0]
+    if landmark_visible(landmarks[LEFT_WRIST]):
+        lm = landmarks[LEFT_WRIST]
+        munecas["izq"] = (lm.x * w, lm.y * h)
+    if landmark_visible(landmarks[RIGHT_WRIST]):
+        lm = landmarks[RIGHT_WRIST]
+        munecas["der"] = (lm.x * w, lm.y * h)
+    return munecas
+
+
+def detectar_celular_en_mano(detecciones_obj, munecas, w, h):
     """
-    Devuelve (cabeza_agachada, brazos_al_pecho, debug_info) donde debug_info
-    trae los valores numéricos crudos, útiles para calibrar los umbrales.
-    Solo requiere nariz, hombros y muñecas visibles: si las caderas no están
-    en cuadro (webcam encuadrando solo torso/cara), se ESTIMA la posición
-    de las caderas a partir del ancho de hombros, en vez de descartar el frame.
+    Revisa las detecciones de 'cell phone' con score suficiente.
+
+    Tier A (fuerte): el celular está cerca de una muñeca visible -> en_mano=True
+    Tier B (respaldo): no hay muñeca visible en este frame, pero el celular
+        detectado tiene buen tamaño relativo al frame (no es un objeto lejano
+        en el fondo) -> se cuenta también como en_mano=True, con menor certeza.
+        Esto cubre el caso común de que la propia mano/celular tape la muñeca
+        justo cuando la persona está mirando la pantalla.
+
+    Devuelve (celular_en_mano: bool, debug_info: dict | None).
+    debug_info se llena si se detectó CUALQUIER celular válido, exista o no
+    una muñeca cerca -- así el CSV permite diagnosticar cada caso por separado.
     """
-    requeridos_idx = [NOSE, LEFT_SHOULDER, RIGHT_SHOULDER, LEFT_WRIST, RIGHT_WRIST]
-    if not all(landmark_visible(landmarks[i]) for i in requeridos_idx):
-        return False, False, None
+    mejor = None  # (criterio_ordenamiento, bbox, score, lado, tier)
+    frame_area = w * h
 
-    def punto_px(idx):
-        lm = landmarks[idx]
-        return (lm.x * w, lm.y * h)
+    for det in detecciones_obj:
+        if not det.categories:
+            continue
+        cat = det.categories[0]
+        if cat.category_name != "cell phone" or cat.score < PHONE_SCORE_MIN:
+            continue
 
-    p_nariz = punto_px(NOSE)
-    p_hombro_izq = punto_px(LEFT_SHOULDER)
-    p_hombro_der = punto_px(RIGHT_SHOULDER)
-    p_muneca_izq = punto_px(LEFT_WRIST)
-    p_muneca_der = punto_px(RIGHT_WRIST)
+        bbox = det.bounding_box
+        centro = (bbox.origin_x + bbox.width / 2, bbox.origin_y + bbox.height / 2)
+        tam_ref = max(bbox.width, bbox.height)
+        if tam_ref < 1e-3:
+            continue
 
-    centro_hombros = ((p_hombro_izq[0] + p_hombro_der[0]) / 2,
-                       (p_hombro_izq[1] + p_hombro_der[1]) / 2)
-    ancho_hombros = distancia(p_hombro_izq, p_hombro_der)
-    if ancho_hombros < 1e-3:
-        return False, False, None
-
-    # Caderas: usar las reales si son visibles, si no, estimarlas
-    # (torso ~1.5x el ancho de hombros, hacia abajo desde la línea de hombros)
-    hip_izq_visible = landmark_visible(landmarks[LEFT_HIP])
-    hip_der_visible = landmark_visible(landmarks[RIGHT_HIP])
-    if hip_izq_visible and hip_der_visible:
-        p_cadera_izq = punto_px(LEFT_HIP)
-        p_cadera_der = punto_px(RIGHT_HIP)
-        centro_caderas = ((p_cadera_izq[0] + p_cadera_der[0]) / 2,
-                           (p_cadera_izq[1] + p_cadera_der[1]) / 2)
-    else:
-        centro_caderas = (centro_hombros[0], centro_hombros[1] + ancho_hombros * 1.5)
-
-    # 1. Medir inclinación de la mirada/cabeza (pitch).
-    # Por defecto se usa SIEMPRE nariz-hombros: es la métrica estable y ya calibrada.
-    # La de ojos/orejas queda disponible detrás de USE_EYES_EARS_METRIC, pero se
-    # desactivó porque su escala es mucho más ruidosa y rompía la calibración dinámica
-    # cuando el brazo tapaba parcialmente la cara.
-    LEFT_EYE, RIGHT_EYE, LEFT_EAR, RIGHT_EAR = 2, 5, 7, 8
-    ojos_orejas_visibles = USE_EYES_EARS_METRIC and all(
-        landmark_visible(landmarks[i]) for i in [LEFT_EYE, RIGHT_EYE, LEFT_EAR, RIGHT_EAR]
-    )
-
-    if ojos_orejas_visibles:
-        p_ojo_izq = punto_px(LEFT_EYE)
-        p_ojo_der = punto_px(RIGHT_EYE)
-        p_oreja_izq = punto_px(LEFT_EAR)
-        p_oreja_der = punto_px(RIGHT_EAR)
-        
-        y_ojos = (p_ojo_izq[1] + p_ojo_der[1]) / 2
-        y_orejas = (p_oreja_izq[1] + p_oreja_der[1]) / 2
-        dist_orejas = distancia(p_oreja_izq, p_oreja_der)
-        
-        if dist_orejas > 1e-3:
-            # A mayor valor, la mirada está más inclinada hacia abajo (ojos más bajos que orejas)
-            mirada_abajo_val = (y_ojos - y_orejas) / dist_orejas
+        if munecas:
+            for lado, p_muneca in munecas.items():
+                d = distancia(centro, p_muneca)
+                d_norm = d / tam_ref
+                candidato = (d_norm, bbox, cat.score, lado, "A")
+                if mejor is None or (mejor[4] == "A" and d_norm < mejor[0]) or mejor[4] == "B":
+                    mejor = candidato
         else:
-            mirada_abajo_val = (p_nariz[1] - centro_hombros[1]) / ancho_hombros
+            # Tier B: sin muñeca visible. Usamos el tamaño relativo del celular
+            # en el frame como proxy de "está en primer plano / en la mano",
+            # en vez de un objeto pequeño y lejano en el fondo.
+            area_rel = (bbox.width * bbox.height) / frame_area
+            if mejor is None:
+                mejor = (area_rel, bbox, cat.score, "?", "B")
+
+    if mejor is None:
+        return False, None
+
+    criterio, bbox, score, lado, tier = mejor
+
+    if tier == "A":
+        celular_en_mano = criterio <= PHONE_WRIST_DIST_FACTOR
+        debug_info = {"dist_norm": criterio, "score": score, "lado": lado, "bbox": bbox, "tier": "A"}
     else:
-        # Fallback a la caída de nariz respecto a hombros
-        mirada_abajo_val = (p_nariz[1] - centro_hombros[1]) / ancho_hombros
+        celular_en_mano = criterio >= PHONE_MIN_AREA_RATIO
+        debug_info = {"dist_norm": criterio, "score": score, "lado": lado, "bbox": bbox, "tier": "B"}
 
-    cabeza_agachada = mirada_abajo_val > head_threshold
-
-    # Medir la distancia de la muñeca a la línea central del torso (de hombros a caderas)
-    dist_izq = dist_punto_segmento(p_muneca_izq, centro_hombros, centro_caderas) / ancho_hombros
-    dist_der = dist_punto_segmento(p_muneca_der, centro_hombros, centro_caderas) / ancho_hombros
-
-    # Bounding box vertical del torso con tolerancia extra hacia abajo (+0.5 * ancho_hombros)
-    # Esto permite detectar si sostiene el teléfono a la altura del pecho, estómago o cintura
-    y_min = centro_hombros[1] - 0.3 * ancho_hombros
-    y_max = centro_caderas[1] + 0.5 * ancho_hombros
-    
-    muneca_izq_en_torso = y_min <= p_muneca_izq[1] <= y_max
-    muneca_der_en_torso = y_min <= p_muneca_der[1] <= y_max
-
-    brazos_al_pecho = (
-        (dist_izq < wrist_threshold and muneca_izq_en_torso) or
-        (dist_der < wrist_threshold and muneca_der_en_torso)
-    )
-
-    debug_info = {
-        "caida_cabeza": mirada_abajo_val,
-        "dist_izq": dist_izq,
-        "dist_der": dist_der,
-        "caderas_estimadas": not (hip_izq_visible and hip_der_visible),
-        "usando_ojos_orejas": ojos_orejas_visibles,
-    }
-
-    return cabeza_agachada, brazos_al_pecho, debug_info
+    return celular_en_mano, debug_info
 
 
-def dibujar_esqueleto(frame, landmarks, w, h):
-    puntos_px = [(int(lm.x * w), int(lm.y * h)) for lm in landmarks]
-    for a, b in CONNECTIONS:
-        cv2.line(frame, puntos_px[a], puntos_px[b], (0, 255, 0), 2)
-    for idx in [NOSE, LEFT_SHOULDER, RIGHT_SHOULDER, LEFT_ELBOW, RIGHT_ELBOW,
-                LEFT_WRIST, RIGHT_WRIST, LEFT_HIP, RIGHT_HIP]:
-        cv2.circle(frame, puntos_px[idx], 4, (0, 200, 255), -1)
+def dibujar_esqueleto_manos(frame, pose_landmarks, w, h):
+    if not pose_landmarks:
+        return
+    landmarks = pose_landmarks[0]
+    for idx, color in [(LEFT_WRIST, (0, 200, 255)), (RIGHT_WRIST, (0, 200, 255))]:
+        if landmark_visible(landmarks[idx]):
+            lm = landmarks[idx]
+            cv2.circle(frame, (int(lm.x * w), int(lm.y * h)), 8, color, -1)
+
+
+def dibujar_detecciones(frame, detecciones_obj):
+    for det in detecciones_obj:
+        if not det.categories:
+            continue
+        cat = det.categories[0]
+        if cat.category_name != "cell phone" or cat.score < PHONE_SCORE_MIN:
+            continue
+        bbox = det.bounding_box
+        x0, y0 = int(bbox.origin_x), int(bbox.origin_y)
+        x1, y1 = int(bbox.origin_x + bbox.width), int(bbox.origin_y + bbox.height)
+        cv2.rectangle(frame, (x0, y0), (x1, y1), (0, 255, 0), 2)
+        cv2.putText(
+            frame, f"cell phone {cat.score:.2f}", (x0, max(0, y0 - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1, cv2.LINE_AA
+        )
 
 
 # --------------------------------------------------------------------------
@@ -255,25 +202,28 @@ def dibujar_esqueleto(frame, landmarks, w, h):
 # --------------------------------------------------------------------------
 
 def main():
-    if not os.path.exists(MODEL_PATH):
-        print(f"[ERROR] No se encontró el modelo '{MODEL_PATH}'.")
-        print("Descárgalo con:")
-        print("  curl -o pose_landmarker_lite.task -L "
-              "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
-              "pose_landmarker_lite/float16/latest/pose_landmarker_lite.task")
-        return
+    for path in (POSE_MODEL_PATH, OBJ_MODEL_PATH):
+        if not os.path.exists(path):
+            print(f"[ERROR] No se encontró el modelo '{path}'. Revisa las instrucciones de descarga en el encabezado de este archivo.")
+            return
 
     BaseOptions = mp_tasks_python.BaseOptions
-    PoseLandmarker = mp_vision.PoseLandmarker
-    PoseLandmarkerOptions = mp_vision.PoseLandmarkerOptions
     VisionRunningMode = mp_vision.RunningMode
 
-    options = PoseLandmarkerOptions(
-        base_options=BaseOptions(model_asset_path=MODEL_PATH),
+    pose_options = mp_vision.PoseLandmarkerOptions(
+        base_options=BaseOptions(model_asset_path=POSE_MODEL_PATH),
         running_mode=VisionRunningMode.VIDEO,
         num_poses=1,
         min_pose_detection_confidence=0.5,
         min_tracking_confidence=0.5,
+    )
+
+    obj_options = mp_vision.ObjectDetectorOptions(
+        base_options=BaseOptions(model_asset_path=OBJ_MODEL_PATH),
+        running_mode=VisionRunningMode.VIDEO,
+        max_results=5,
+        score_threshold=PHONE_SCORE_MIN,
+        category_allowlist=["cell phone"],
     )
 
     cap = cv2.VideoCapture(CAM_INDEX)
@@ -281,35 +231,23 @@ def main():
         print("[ERROR] No se pudo abrir la cámara.")
         return
 
-    # Inicializar registro de posturas en CSV
-    log_file_path = "registro_posturas.csv"
+    log_file_path = "registro_celular.csv"
     file_exists = os.path.exists(log_file_path)
     log_file = open(log_file_path, mode="a", newline="", encoding="utf-8")
     log_writer = csv.writer(log_file)
     if not file_exists:
         log_writer.writerow([
-            "timestamp", 
-            "mirada_abajo", 
-            "valor_mirada", 
-            "brazos_al_pecho", 
-            "dist_izq", 
-            "dist_der", 
-            "alerta_activa",
-            "umbral_mirada"
+            "timestamp", "celular_detectado", "score", "lado",
+            "dist_o_area", "tier", "alerta_activa"
         ])
-    print(f"[INFO] Registrando valores de postura en '{log_file_path}'...")
 
-    # Variables de calibración dinámica de mirada/cabeza
-    calibrando = True
-    frames_calibracion = []
-    baseline_mirada = 0.0
-    head_threshold = 0.15  # Umbral temporal inicial antes de calibrar
-
-    contador_postura_sostenida = 0
+    historial_deteccion = []  # lista de (timestamp, celular_en_mano: bool)
     ultima_alerta_ts = 0.0
     inicio = time.time()
 
-    with PoseLandmarker.create_from_options(options) as landmarker:
+    with mp_vision.PoseLandmarker.create_from_options(pose_options) as pose_landmarker, \
+         mp_vision.ObjectDetector.create_from_options(obj_options) as object_detector:
+
         while cap.isOpened():
             ok, frame = cap.read()
             if not ok:
@@ -319,71 +257,41 @@ def main():
             frame = cv2.flip(frame, 1)
             h, w, _ = frame.shape
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-
             mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
             timestamp_ms = int((time.time() - inicio) * 1000)
-            resultado = landmarker.detect_for_video(mp_image, timestamp_ms)
 
-            cabeza_agachada = False
-            brazos_al_pecho = False
-            debug_info = None
+            resultado_pose = pose_landmarker.detect_for_video(mp_image, timestamp_ms)
+            resultado_obj = object_detector.detect_for_video(mp_image, timestamp_ms)
 
-            if resultado.pose_landmarks:
-                landmarks = resultado.pose_landmarks[0]
-                dibujar_esqueleto(frame, landmarks, w, h)
-                
-                # Obtener valores usando el umbral dinámico de cabeza
-                cabeza_agachada, brazos_al_pecho, debug_info = evaluar_postura(
-                    landmarks, w, h, head_threshold, WRIST_TO_CHEST_RATIO_THRESHOLD
-                )
+            munecas = extraer_munecas(resultado_pose.pose_landmarks, w, h)
+            celular_en_mano, debug_info = detectar_celular_en_mano(resultado_obj.detections, munecas, w, h)
 
-                if debug_info is not None:
-                    # Calibración dinámica automática/manual
-                    if calibrando:
-                        frames_calibracion.append(debug_info["caida_cabeza"])
-                        if len(frames_calibracion) >= 30:
-                            baseline_mirada = sum(frames_calibracion) / len(frames_calibracion)
-                            # El umbral dinámico es la línea base más un offset (ej: 0.12)
-                            head_threshold = baseline_mirada + MIRADA_ABAJO_OFFSET
-                            calibrando = False
-                            print(f"[INFO] Calibración automática terminada.")
-                            print(f"       Línea base (mirada recta): {baseline_mirada:.4f}")
-                            print(f"       Nuevo umbral (mirada abajo): {head_threshold:.4f}")
+            dibujar_esqueleto_manos(frame, resultado_pose.pose_landmarks, w, h)
+            dibujar_detecciones(frame, resultado_obj.detections)
 
-            # Solo evaluar sospecha si ya terminó la calibración
-            postura_sospechosa = cabeza_agachada and brazos_al_pecho if not calibrando else False
+            ahora_ts = time.time()
+            historial_deteccion.append((ahora_ts, celular_en_mano))
+            # Descartar muestras fuera de la ventana temporal
+            corte = ahora_ts - VENTANA_SEGUNDOS
+            while historial_deteccion and historial_deteccion[0][0] < corte:
+                historial_deteccion.pop(0)
 
-            if postura_sospechosa:
-                contador_postura_sostenida += 1
-            else:
-                contador_postura_sostenida = 0
+            n_muestras = len(historial_deteccion)
+            n_true = sum(1 for _, v in historial_deteccion if v)
+            ratio_ventana = (n_true / n_muestras) if n_muestras > 0 else 0.0
+            # Exigir un mínimo de muestras para no disparar con 1-2 detecciones sueltas
+            # justo al iniciar la ventana
+            alerta_activa = n_muestras >= 3 and ratio_ventana >= MIN_RATIO_VENTANA
 
-            alerta_activa = contador_postura_sostenida >= FRAMES_TO_CONFIRM
-
-            # Registrar los valores en el CSV (en cada frame para garantizar actualización)
             timestamp_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
             if debug_info is not None:
                 log_writer.writerow([
-                    timestamp_str,
-                    cabeza_agachada,
-                    round(debug_info['caida_cabeza'], 4),
-                    brazos_al_pecho,
-                    round(debug_info['dist_izq'], 4),
-                    round(debug_info['dist_der'], 4),
-                    alerta_activa,
-                    round(head_threshold, 4)
+                    timestamp_str, celular_en_mano, round(debug_info["score"], 3),
+                    debug_info["lado"], round(debug_info["dist_norm"], 4),
+                    debug_info["tier"], alerta_activa
                 ])
             else:
-                log_writer.writerow([
-                    timestamp_str,
-                    False,
-                    "",
-                    False,
-                    "",
-                    "",
-                    alerta_activa,
-                    round(head_threshold, 4)
-                ])
+                log_writer.writerow([timestamp_str, False, "", "", "", "", alerta_activa])
             log_file.flush()
 
             if alerta_activa:
@@ -391,63 +299,35 @@ def main():
                 if ahora - ultima_alerta_ts > ALERT_COOLDOWN_SEC:
                     reproducir_alerta()
                     ultima_alerta_ts = ahora
-
-                # Rectángulo rojo llamativo más grande (altura de 80px)
-                cv2.rectangle(frame, (0, 0), (w, 80), (0, 0, 255), -1)
-                
-                # Dibujar el ojo dibujado vectorialmente
-                dibujar_ojo(frame, 45, 40, size=22)
-                
-                # Dibujar el texto agrandado y en negrita (escala=0.9, grosor=2)
+                cv2.rectangle(frame, (0, 0), (w, 60), (0, 0, 255), -1)
                 cv2.putText(
-                    frame, "POSIBLE USO DE CELULAR",
-                    (90, 52), cv2.FONT_HERSHEY_DUPLEX, 0.9,
-                    (255, 255, 255), 2, cv2.LINE_AA
+                    frame, "ALERTA: celular en uso", (10, 40),
+                    cv2.FONT_HERSHEY_DUPLEX, 0.8, (255, 255, 255), 2, cv2.LINE_AA
                 )
 
-            # Mostrar estado de calibración en la parte superior si está activo
-            if calibrando:
-                cv2.rectangle(frame, (0, 0), (w, 40), (0, 165, 255), -1)
-                txt_calib = f"CALIBRANDO POSTURA: Mira al frente ({len(frames_calibracion)}/30)"
-                cv2.putText(
-                    frame, txt_calib, (10, 25),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2, cv2.LINE_AA
+            if debug_info is not None:
+                criterio_txt = (
+                    f"dist_norm={debug_info['dist_norm']:.2f} (umbral {PHONE_WRIST_DIST_FACTOR})"
+                    if debug_info["tier"] == "A" else
+                    f"area_rel={debug_info['dist_norm']:.4f} (umbral {PHONE_MIN_AREA_RATIO})"
                 )
-
-            estado_txt = f"Mirada abajo: {cabeza_agachada}  |  Brazos al pecho: {brazos_al_pecho}"
+                estado_txt = (
+                    f"celular_en_mano={celular_en_mano} [tier {debug_info['tier']}]  "
+                    f"score={debug_info['score']:.2f}  lado={debug_info['lado']}  {criterio_txt}  "
+                    f"ventana={n_true}/{n_muestras} ({ratio_ventana:.0%}, umbral {MIN_RATIO_VENTANA:.0%})"
+                )
+            else:
+                estado_txt = f"Sin celular detectado  ventana={n_true}/{n_muestras} ({ratio_ventana:.0%})"
             cv2.putText(
-                frame, estado_txt, (10, h - 40),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1, cv2.LINE_AA
+                frame, estado_txt, (10, h - 15),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1, cv2.LINE_AA
             )
 
-            # Panel de calibración: valores numéricos crudos vs. sus umbrales
-            if debug_info is not None:
-                cad_txt = "(estimadas)" if debug_info["caderas_estimadas"] else "(reales)"
-                metric_name = "ojos-orejas" if debug_info["usando_ojos_orejas"] else "nariz-hombros"
-                calib_status = f"Umbral={head_threshold:.2f} ('c' para recalibrar)"
-                debug_txt = (
-                    f"mirada_abajo={debug_info['caida_cabeza']:.2f} [{metric_name}] ({calib_status}) | "
-                    f"dist_muneca=min({debug_info['dist_izq']:.2f},{debug_info['dist_der']:.2f}) "
-                    f"(umbral {WRIST_TO_CHEST_RATIO_THRESHOLD}) {cad_txt}"
-                )
-                cv2.putText(
-                    frame, debug_txt, (10, h - 15),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1, cv2.LINE_AA
-                )
-
-            cv2.imshow("Phone Stairs Alert", frame)
-            
-            # Capturar teclado para salir ('q') o recalibrar ('c')
-            key = cv2.waitKey(1) & 0xFF
-            if key == ord('q'):
+            cv2.imshow("Phone Stairs Alert v2", frame)
+            if cv2.waitKey(1) & 0xFF == ord('q'):
                 break
-            elif key == ord('c'):
-                calibrando = True
-                frames_calibracion = []
-                print("[INFO] Iniciando calibración manual de postura recta...")
 
     log_file.close()
-    print(f"[INFO] Registro finalizado. Datos guardados en '{log_file_path}'.")
     cap.release()
     cv2.destroyAllWindows()
 
